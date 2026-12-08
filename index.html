@@ -74,6 +74,7 @@ details summary{cursor:pointer;color:var(--mute)}
   <div class="status"><span class="dot" id="dot"></span><span id="statusTxt">Disconnected</span>
     <button class="primary" id="btnConn">Connect</button></div>
 </header>
+<div id="err" class="err" role="alert" hidden style="grid-column:1/-1"></div>
 
 <section class="c12">
   <div class="gauge-wrap">
@@ -89,8 +90,6 @@ details summary{cursor:pointer;color:var(--mute)}
       <div class="stats">
         <div class="stat"><span>Mode</span><b><span class="badge s0" id="state">–</span></b></div>
         <div class="stat"><span>Advance now (interpolated)</span><b id="adv">–</b></div>
-        <div class="stat"><span>Commands received by board</span><b id="cmds">–</b></div>
-        <div class="stat"><span>Frames / s</span><b id="fps">–</b></div>
       </div>
     </div>
   </div>
@@ -107,34 +106,9 @@ details summary{cursor:pointer;color:var(--mute)}
     <label>Set all to</label>
     <select id="allSel" disabled></select>
     <button id="btnAll" disabled>Apply to all</button>
-    <button id="btnZero" disabled>Zero</button>
+    <select id="car" aria-label="Car"></select>
   </div>
   <canvas id="curve" style="height:170px" aria-label="Advance curve"></canvas>
-  <p class="note">Each slot is the advance at that RPM; the board interpolates linearly between neighbouring points and holds the last value above 7000 RPM.
-  Orange outline = edited, not yet sent. “Send changes” updates the running table; “Save to flash” keeps it after power-off.
-  Range is 0–15° in 1° steps. The two highlighted slots are the ones currently being interpolated. The dashed line is the board's table, the solid line is your edit.</p>
-</section>
-
-<section class="c7">
-  <h2>Console</h2>
-  <div id="log" role="log"></div>
-  <div class="row">
-    <input type="text" id="cmdIn" placeholder="e.g. AD3=12, ZERO, SAVE" style="flex:1" disabled>
-    <button id="btnSend" disabled>Send</button>
-    <button id="btnClear">Clear</button>
-  </div>
-</section>
-
-<section class="c5">
-  <h2>Bluetooth settings</h2>
-  <details open><summary>Bluetooth UUID settings</summary>
-    <div class="row">
-      <label for="uSvc">Service</label><input type="text" id="uSvc" value="55535343-fe7d-4ae5-8fa9-9fafd205e455" placeholder="auto-detect" style="width:100%">
-      <label for="uTx">Notify char (module → web)</label><input type="text" id="uTx" value="49535343-1e4d-4bd9-ba61-23c647249616" placeholder="auto-detect" style="width:100%">
-      <label for="uRx">Write char (web → module)</label><input type="text" id="uRx" value="49535343-8841-43f4-a8d4-ecbe34729bb3" placeholder="auto-detect" style="width:100%">
-    </div>
-    <p class="note">Pre-filled with the UUIDs found in your Advancer APK. Clear the fields to auto-detect instead. Enter 16-bit (e.g. ffe1) or full 128-bit UUIDs if your PB-03F firmware uses a custom service.</p>
-  </details>
 </section>
 </main>
 
@@ -145,18 +119,32 @@ const $ = id => document.getElementById(id);
 const STATES = ['Petrol','Transition','CNG'];
 const BIN_LABELS = ['0','1000','2000','3000','4000','5000','6000','7000'];
 const MAX_RPM = 8000;
-// Service UUIDs the page may access (Web Bluetooth requires them up front)
-const KNOWN_SERVICES = ['55535343-fe7d-4ae5-8fa9-9fafd205e455',0xfee0,0xfee7,0xae00,0xabf0,0xfd00,
-  '6e400001-b5a3-f393-e0a9-e50e24dcca9e','49535343-fe7d-4ae5-8fa9-9fafd205e455',
-  '0000ffe0-0000-1000-8000-00805f9b34fb'];
-for(const base of [0xff00,0xffa0,0xffb0,0xffc0,0xffd0,0xffe0,0xfff0])
-  for(let i=0;i<16;i++) if(!KNOWN_SERVICES.includes(base+i)) KNOWN_SERVICES.push(base+i);
+// Bluetooth UUIDs of the PB-03F transparent-UART service (taken from the Advancer APK)
+const SVC_UUID='55535343-fe7d-4ae5-8fa9-9fafd205e455';
+const TX_UUID ='49535343-1e4d-4bd9-ba61-23c647249616'; // notify: module -> web
+const RX_UUID ='49535343-8841-43f4-a8d4-ecbe34729bb3'; // write:  web -> module
+
+/* ===== CAR PRESETS (fixed) =====
+   8 values = advance in degrees (0-15) at 0, 1000, 2000 ... 7000 RPM.
+   These are generic starting values for petrol -> CNG. Replace them with
+   the numbers you measure on the dynamometer. */
+const GENERIC=[0,2,5,8,10,11,11,10];
+const CARS=[
+  {name:'Pride (پراید)',      table:GENERIC},
+  {name:'Saina (ساینا)',      table:GENERIC},
+  {name:'Shahin (شاهین)',     table:GENERIC},
+  {name:'Peugeot 206 (پژو ۲۰۶)', table:GENERIC},
+  {name:'Peugeot 207 (پژو ۲۰۷)', table:GENERIC},
+  {name:'Peugeot Pars (پژو پارس)', table:GENERIC},
+  {name:'Dena (دنا)',         table:GENERIC},
+  {name:'Samand (سمند)',      table:GENERIC},
+];
 
 let dev=null, txChar=null, rxChar=null, rxBuf='', sendQ=[], sending=false;
 let board=null;          // last table reported by board (array of 8)
 let edit=new Array(8).fill(0);
 let touched=false;       // user has edited -> don't overwrite from telemetry
-const hist=[]; let frames=0, lastRpm=0;
+const hist=[]; let lastRpm=0;
 // Same maths as the firmware but with 1000 RPM spacing: points at 0,1000..7000 RPM, linear between, flat above 7000
 function interp(t,rpm){
   if(rpm>=7000) return t[7];
@@ -171,10 +159,16 @@ for(let i=0;i<8;i++){
   d.innerHTML=`<small>${BIN_LABELS[i]}</small>`;
   const s=document.createElement('select'); s.setAttribute('aria-label','Advance for '+BIN_LABELS[i]+' RPM');
   for(let v=0;v<16;v++) s.add(new Option(v+'°',v));
-  s.onchange=()=>{edit[i]=+s.value; touched=true; refreshDirty();};
+  s.onchange=()=>{edit[i]=+s.value; touched=true; $('car').value=''; refreshDirty();};
   d.appendChild(s); binsEl.appendChild(d); selects.push(s);
 }
 for(let v=0;v<16;v++) $('allSel').add(new Option(v+'°',v));
+$('car').add(new Option('— select car —',''));
+CARS.forEach((c,i)=>$('car').add(new Option(c.name,i)));
+$('car').onchange=()=>{
+  const c=CARS[$('car').value]; if(!c) return;
+  edit=c.table.slice(); touched=true; refreshDirty();   // load into the editor; press “Send changes” to apply
+};
 
 function drawCurve(){
   const c=$('curve'); if(!c) return;
@@ -211,19 +205,16 @@ function setConn(on,txt){
   $('dot').classList.toggle('on',on);
   $('statusTxt').textContent=txt;
   $('btnConn').textContent=on?'Disconnect':'Connect';
-  ['btnSave','btnAll','btnZero','allSel','btnSend','cmdIn']
+  ['btnSave','btnAll','allSel']
     .forEach(id=>$(id).disabled=!on);
   refreshDirty();
 }
 
-/* ---------- log ---------- */
+/* ---------- messages ---------- */
 function log(t,cls){
-  const el=$('log'), atEnd=el.scrollTop+el.clientHeight>=el.scrollHeight-8;
-  const s=document.createElement('span'); if(cls) s.className=cls; s.textContent=t+'\n'; el.appendChild(s);
-  while(el.childNodes.length>400) el.removeChild(el.firstChild);
-  if(atEnd) el.scrollTop=el.scrollHeight;
+  if(cls==='err'){ console.warn(t); const e=$('err'); e.textContent=t; e.hidden=false; }
+  else console.log(t);
 }
-$('btnClear').onclick=()=>{$('log').textContent='';};
 
 /* ---------- gauge ---------- */
 function arc(r,a0,a1){ // angles in degrees, 180 = left, 0 = right (top half)
@@ -262,10 +253,8 @@ function handleLine(line){
     const p=line.slice(1).split(',');
     const rpm=parseInt(p[0],10), tbl=parseInt(p[1],16), adv=parseInt(p[2],10);
     if(isNaN(rpm)||isNaN(tbl)) { log(line,'err'); return; }
-    frames++;
     setGauge(rpm); hist.push(rpm); if(hist.length>300) hist.shift(); drawChart();
     lastRpm=rpm;
-    if(p.length>3) $('cmds').textContent=p[3];
     if(p.length>4){const s=+p[4]; const b=$('state'); b.textContent=STATES[s]??s; b.className='badge s'+s;}
     const t=[]; for(let i=0;i<8;i++) t.push((tbl>>>(i*4))&0xF);
     const changed=!board||t.some((v,i)=>v!==board[i]);
@@ -287,7 +276,6 @@ function onData(bytes){
   while((i=rxBuf.search(/[\r\n]/))>=0){ const l=rxBuf.slice(0,i); rxBuf=rxBuf.slice(i+1); handleLine(l); }
   if(rxBuf.length>200) rxBuf='';
 }
-setInterval(()=>{$('fps').textContent=dev?frames:'–'; frames=0;},1000);
 
 /* ---------- sending (queued: board polls its UART buffer every ~40 ms) ---------- */
 function send(cmd){ sendQ.push(cmd); pump(); }
@@ -312,15 +300,16 @@ const norm=u=>{u=u.trim().toLowerCase(); if(!u) return null; return /^[0-9a-f]{4
 async function connect(){
   if(!navigator.bluetooth){ alert('Web Bluetooth is not available. Use Chrome or Edge (desktop/Android) over HTTPS or localhost.'); return; }
   try{
-    const custom=norm($('uSvc').value);
-    const services=custom?[custom,...KNOWN_SERVICES]:KNOWN_SERVICES;
+    $('err').hidden=true;
+    const custom=SVC_UUID;
+    const services=[SVC_UUID];
     dev=await navigator.bluetooth.requestDevice({acceptAllDevices:true, optionalServices:services});
     dev.addEventListener('gattserverdisconnected',onDisc);
     setConn(false,'Connecting…');
     const server=await dev.gatt.connect();
     let svcs=[]; try{ svcs=await server.getPrimaryServices(); }catch(e){ log('Service discovery: '+e.message,'err'); }
     log('Accessible services: '+(svcs.length?svcs.map(x=>x.uuid).join(', '):'none'));
-    const wantTx=norm($('uTx').value), wantRx=norm($('uRx').value);
+    const wantTx=TX_UUID, wantRx=RX_UUID;
     let tx=null, rx=null;
     for(const s of svcs){
       if(custom && s.uuid!==BluetoothUUID.getService(custom)) continue;
@@ -350,18 +339,14 @@ async function connect(){
     if(dev&&dev.gatt.connected) dev.gatt.disconnect(); else onDisc();
   }
 }
-function onDisc(){ txChar=rxChar=null; sendQ.length=0; board=null; setConn(false,'Disconnected'); ['adv','cmds','fps'].forEach(i=>$(i).textContent='–'); const b=$('state'); b.textContent='–'; b.className='badge s0'; setGauge(0); }
+function onDisc(){ txChar=rxChar=null; sendQ.length=0; board=null; setConn(false,'Disconnected'); ['adv'].forEach(i=>$(i).textContent='–'); const b=$('state'); b.textContent='–'; b.className='badge s0'; setGauge(0); }
 $('btnConn').onclick=()=>{ if(dev&&dev.gatt.connected) dev.gatt.disconnect(); else connect(); };
 
 /* ---------- actions ---------- */
 $('btnApply').onclick=()=>{ for(let i=0;i<8;i++) if(!board||edit[i]!==board[i]) send(`AD${i}=${edit[i]}`); };
 $('btnRevert').onclick=()=>{ edit=board.slice(); touched=false; refreshDirty(); };
 $('btnSave').onclick=()=>{ if(confirm('Write the current table to flash?')) send('SAVE'); };
-$('btnZero').onclick=()=>{ edit.fill(0); touched=true; send('ZERO'); refreshDirty(); };
-$('btnAll').onclick=()=>{ const v=+$('allSel').value; edit.fill(v); touched=true; for(let i=0;i<8;i++) if(!board||board[i]!==v) send(`AD${i}=${v}`); refreshDirty(); };
-function manual(){ const v=$('cmdIn').value.trim(); if(v.length>15){ alert('Max 15 characters (board buffer is 16 bytes).'); return;} if(v){ send(v); $('cmdIn').value=''; } }
-$('btnSend').onclick=manual;
-$('cmdIn').addEventListener('keydown',e=>{ if(e.key==='Enter') manual(); });
+$('btnAll').onclick=()=>{ $('car').value=''; const v=+$('allSel').value; edit.fill(v); touched=true; for(let i=0;i<8;i++) if(!board||board[i]!==v) send(`AD${i}=${v}`); refreshDirty(); };
 
 setConn(false,'Disconnected'); drawChart();
 })();
