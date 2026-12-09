@@ -7,12 +7,12 @@
 <style>
 :root{
   --bg:#e9ecef; --panel:#fff; --ink:#15202b; --mute:#5d6b79; --line:#cdd5dc;
-  --accent:#0b6e4f; --accent-ink:#fff; --warn:#c2410c; --blue:#1d4ed8; --gauge:#dfe5ea;
+  --accent:#0b6e4f; --accent-ink:#fff; --warn:#c2410c; --red:#c62828; --blue:#1d4ed8; --gauge:#dfe5ea;
   color-scheme:light;
 }
 @media (prefers-color-scheme:dark){
   :root{--bg:#0f1519; --panel:#182128; --ink:#e7edf2; --mute:#93a2b0; --line:#2b3944;
-    --accent:#34d399; --accent-ink:#04231a; --warn:#fb923c; --blue:#7aa2ff; --gauge:#26323b; color-scheme:dark;}
+    --accent:#34d399; --accent-ink:#04231a; --warn:#fb923c; --red:#ef4444; --blue:#7aa2ff; --gauge:#26323b; color-scheme:dark;}
 }
 *{box-sizing:border-box}
 html,body{margin:0}
@@ -21,6 +21,7 @@ body{background:var(--bg);color:var(--ink);font:15px/1.45 "Segoe UI",system-ui,s
 main{max-width:1000px;margin:0 auto;display:grid;gap:14px;grid-template-columns:repeat(12,1fr)}
 header{grid-column:1/-1;display:flex;flex-wrap:wrap;gap:12px;align-items:center;justify-content:space-between}
 h1{font-size:20px;margin:0;letter-spacing:.2px}
+h1+.fw{color:var(--mute);font-size:13px;margin-top:2px}
 h2{font-size:15px;margin:0 0 10px}
 section{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:16px}
 .c12{grid-column:span 12}.c7{grid-column:span 7}.c5{grid-column:span 5}
@@ -29,6 +30,7 @@ button,select,input{font:inherit;color:inherit}
 button{background:var(--panel);border:1px solid var(--line);border-radius:7px;padding:7px 12px;cursor:pointer}
 button:hover:not(:disabled){border-color:var(--mute)}
 button:disabled{opacity:.45;cursor:not-allowed}
+button.danger{background:var(--red);color:#fff;border-color:var(--red);font-weight:600}
 button.primary{background:var(--accent);color:var(--accent-ink);border-color:var(--accent);font-weight:600}
 button:focus-visible,select:focus-visible,input:focus-visible{outline:2px solid var(--blue);outline-offset:2px}
 .status{display:flex;gap:8px;align-items:center;color:var(--mute)}
@@ -70,9 +72,9 @@ details summary{cursor:pointer;color:var(--mute)}
 <body>
 <main>
 <header>
-  <h1>CNG Crank Timing Advancer</h1>
+  <div><h1>CNG Crank Timing Advancer</h1><div class="fw" id="fw"></div></div>
   <div class="status"><span class="dot" id="dot"></span><span id="statusTxt">Disconnected</span>
-    <button class="primary" id="btnConn">Connect</button></div>
+    <button class="danger" id="btnConn">Connect</button></div>
 </header>
 <div id="err" class="err" role="alert" hidden style="grid-column:1/-1"></div>
 
@@ -89,7 +91,7 @@ details summary{cursor:pointer;color:var(--mute)}
     <div>
       <div class="stats">
         <div class="stat"><span>Mode</span><b><span class="badge s0" id="state">–</span></b></div>
-        <div class="stat"><span>Advance now (interpolated)</span><b id="adv">–</b></div>
+        <div class="stat"><span>Advance now</span><b id="adv">–</b></div>
       </div>
     </div>
   </div>
@@ -205,6 +207,7 @@ function setConn(on,txt){
   $('dot').classList.toggle('on',on);
   $('statusTxt').textContent=txt;
   $('btnConn').textContent=on?'Disconnect':'Connect';
+  $('btnConn').classList.toggle('primary',on); $('btnConn').classList.toggle('danger',!on);
   ['btnSave','btnAll','allSel']
     .forEach(id=>$(id).disabled=!on);
   refreshDirty();
@@ -263,13 +266,27 @@ function handleLine(line){
     if(changed||!touched) refreshDirty();
     if(touched && !t.some((v,i)=>v!==edit[i])) touched=false; // board caught up with edits
     // highlight active bin
-    $('adv').textContent=interp(t,rpm).toFixed(1)+'°';
+    $('adv').textContent=(isNaN(adv)?interp(t,rpm).toFixed(1):adv)+'°';
     for(let i=0;i<8;i++) $('bin'+i).classList.remove('cur');
     const idx=Math.min(7,Math.floor(rpm/1000)); $('bin'+idx).classList.add('cur'); if(rpm<7000) $('bin'+(idx+1)).classList.add('cur');
     drawCurve();
   } else if(line[0]==='#'){ /* short status frame, ignored */ }
-  else log(line);
+  else fwLine(line);
 }
+// Boot banner sent once by the board at power-up:
+// "Negarin Sanat Asia Co." / "Crank Timing Advancer for CNG" / "Ver 3.06 @ 2026" / "Boot Time: n ms"
+const fwInfo={};
+try{ Object.assign(fwInfo, JSON.parse(localStorage.getItem('cngFw')||'{}')); }catch(e){}
+function showFw(){ $('fw').textContent=[fwInfo.co,fwInfo.prod,fwInfo.ver].filter(Boolean).join(' · '); }
+function fwLine(l){
+  if(/^Ver\s/i.test(l)) fwInfo.ver='Firmware '+l.replace(/^Ver\s*/i,'v');
+  else if(/Negarin/i.test(l)) fwInfo.co=l;
+  else if(/Crank Timing/i.test(l)) fwInfo.prod=l;
+  else return;
+  showFw();
+  try{ localStorage.setItem('cngFw',JSON.stringify(fwInfo)); }catch(e){}
+}
+showFw();
 function onData(bytes){
   rxBuf+=new TextDecoder().decode(bytes);
   let i;
